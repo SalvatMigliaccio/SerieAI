@@ -74,25 +74,75 @@ def _rule_based_predict(match, home_stats, away_stats):
     ac = match.away_team_code
     h_elo = BASE_ELO.get(hc,1600) + ((getattr(home_stats,"points",40)-40)*2 if home_stats else 0)
     a_elo = BASE_ELO.get(ac,1600) + ((getattr(away_stats,"points",40)-40)*2 if away_stats else 0)
+    
     base_h = _elo_win_prob(h_elo,a_elo)+0.08
     hf = _form_score(getattr(home_stats,"form",[]) if home_stats else [])
     af = _form_score(getattr(away_stats,"form",[]) if away_stats else [])
-    fd = (hf-af)*0.10
-    raw_h = min(max(base_h+fd,0.05),0.85)
-    raw_a = min(max(1-base_h-fd,0.05),0.70)
-    draw_b = max(0,0.32-abs(h_elo-a_elo)/1000)
-    raw_d  = 0.24+draw_b
+    fd = (hf-af)*0.15  # Aumentato per più variabilità
+    
+    raw_h = min(max(base_h+fd,0.05),0.90)
+    raw_a = min(max(1-base_h-fd,0.05),0.85)
+    
+    # Pareggio variabile basato su ELO
+    elo_diff = abs(h_elo-a_elo)
+    if elo_diff < 50:
+        base_draw = 0.35
+    elif elo_diff < 100:
+        base_draw = 0.28
+    elif elo_diff > 200:
+        base_draw = 0.18
+    else:
+        base_draw = 0.25
+    
+    raw_d = base_draw + max(0, 0.10 - elo_diff/2000)
+    
     tot = raw_h+raw_d+raw_a
-    hp = round(raw_h/tot,3); dp=round(raw_d/tot,3); ap=round(1-hp-dp,3)
+    hp = round(raw_h/tot,3)
+    dp = round(raw_d/tot,3)
+    ap = round(1-hp-dp,3)
+    
+    # xG migliorato
     hgf = getattr(home_stats,"goals_per_game",1.5) if home_stats else 1.5
     agf = getattr(away_stats,"goals_per_game",1.3) if away_stats else 1.3
     hga = getattr(home_stats,"conceded_per_game",1.2) if home_stats else 1.2
     aga = getattr(away_stats,"conceded_per_game",1.2) if away_stats else 1.2
-    hxg = max((hgf*0.6+aga*0.4)*(1+fd),0.3)
-    axg = max((agf*0.6+hga*0.4)*(1-fd),0.3)
+    
+    hxg_base = (hgf*0.55 + aga*0.45)
+    hxg_form_boost = fd * 0.8
+    hxg = max(hxg_base * (1 + hxg_form_boost), 0.3)
+    
+    axg_base = (agf*0.50 + hga*0.50) * 0.92
+    axg_form_boost = -fd * 0.8
+    axg = max(axg_base * (1 + axg_form_boost), 0.2)
+    
+    if elo_diff > 150:
+        if h_elo > a_elo:
+            hxg *= 1.15
+            axg *= 0.85
+        else:
+            axg *= 1.10
+            hxg *= 0.90
+    
+    hxg = min(max(hxg, 0.4), 3.5)
+    axg = min(max(axg, 0.3), 3.0)
+    
+    def smart_round(xg):
+        base = int(xg)
+        decimal = xg - base
+        if decimal >= 0.65:
+            return base + 1
+        elif decimal >= 0.35:
+            return base + (1 if (base + decimal) > (base + 0.5) else 0)
+        else:
+            return base
+    
+    hxg_rounded = smart_round(hxg)
+    axg_rounded = smart_round(axg)
+    
     maxp = max(hp,dp,ap)
-    conf = min(95,int(50+((maxp-0.33)/(0.9-0.33))*45))
-    return hp,dp,ap,f"{round(hxg)}-{round(axg)}",_over25(hxg+axg),_btts(hxg,axg),conf,"rule-based-v1.0",12
+    conf = min(95,int(50+((maxp-0.33)/(0.85-0.33))*45))
+    
+    return hp,dp,ap,f"{hxg_rounded}-{axg_rounded}",_over25(hxg+axg),_btts(hxg,axg),conf,"rule-based-v2.0",15
 
 
 # ── ML-based predict ─────────────────────────────────────────────────────────
@@ -181,20 +231,59 @@ def _ml_predict(bundle, match, home_stats, away_stats):
         dp = round(float(proba_1x2[1]), 3)
         ap = round(1 - hp - dp, 3)
 
-        # Predicted score via xG (rule-based component, no leakage)
+        # Predicted score via xG migliorato (più variabile)
         hgf = getattr(home_stats,"goals_per_game",1.4) if home_stats else 1.4
         agf = getattr(away_stats,"goals_per_game",1.3) if away_stats else 1.3
         hga = getattr(home_stats,"conceded_per_game",1.2) if home_stats else 1.2
         aga = getattr(away_stats,"conceded_per_game",1.2) if away_stats else 1.2
-        hxg = max((hgf*0.6+aga*0.4), 0.3)
-        axg = max((agf*0.6+hga*0.4), 0.3)
-        score = f"{round(hxg)}-{round(axg)}"
+        
+        # Forma recente
+        def form_pts(s):
+            f = getattr(s,"form",[]) if s else []
+            return sum(FORM_PTS.get(r,1) for r in f)/max(len(f),1) if f else 1.0
+        
+        hf = form_pts(home_stats)
+        af = form_pts(away_stats)
+        fd = (hf-af)/3  # Differenziale forma normalizzato
+        
+        # ELO per boost/penalità
+        hc = match.home_team_code
+        ac = match.away_team_code
+        h_elo = BASE_ELO.get(hc,1600)
+        a_elo = BASE_ELO.get(ac,1600)
+        elo_diff = h_elo - a_elo
+        
+        # xG casa: attacco casa + difesa trasferta + forma + ELO
+        hxg_base = (hgf*0.55 + aga*0.45)
+        hxg_boost = fd * 0.8 + (elo_diff/1000) * 0.5
+        hxg = max(hxg_base * (1 + hxg_boost), 0.4)
+        
+        # xG trasferta: attacco trasferta + difesa casa, penalità trasferta
+        axg_base = (agf*0.50 + hga*0.50) * 0.92
+        axg_boost = -fd * 0.8 - (elo_diff/1000) * 0.5
+        axg = max(axg_base * (1 + axg_boost), 0.3)
+        
+        # Limita range
+        hxg = min(max(hxg, 0.4), 3.5)
+        axg = min(max(axg, 0.3), 3.0)
+        
+        # Smart rounding basato su probabilità
+        def smart_round(xg, prob_high):
+            base = int(xg)
+            decimal = xg - base
+            # Se la probabilità di vittoria è alta, arrotonda per eccesso più facilmente
+            threshold = 0.55 - (prob_high - 0.5) * 0.3
+            return base + 1 if decimal >= threshold else base
+        
+        hxg_rounded = smart_round(hxg, hp)
+        axg_rounded = smart_round(axg, ap)
+        score = f"{hxg_rounded}-{axg_rounded}"
 
         maxp = max(hp, dp, ap)
-        conf = min(95, int(50 + ((maxp-0.33)/(0.9-0.33))*45))
+        conf = min(95, int(50 + ((maxp-0.33)/(0.85-0.33))*45))
 
         meta_trained = _meta or {}
-        model_version = meta_trained.get("model_version", "xgb-lgb-ensemble-v1.0")
+        model_version = meta_trained.get("model_version", "xgb-lgb-ensemble-v2.0")
         n_features    = len(meta_trained.get("feature_cols", [])) or 40
 
         return hp, dp, ap, score, over25, btts, conf, model_version, n_features

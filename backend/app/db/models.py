@@ -137,3 +137,123 @@ class Prediction(Base):
     evaluated_at = Column(DateTime)
 
     match_rel = relationship("Match", back_populates="prediction")
+
+
+class Player(Base):
+    """Giocatori con statistiche e forma."""
+    __tablename__ = "players"
+
+    id = Column(Integer, primary_key=True)
+    external_id = Column(String(50), unique=True, index=True)  # ID da API esterna
+    name = Column(String(100), nullable=False)
+    team_id = Column(Integer, ForeignKey("teams.id"), nullable=False)
+    position = Column(String(20))  # GK, DEF, MID, FWD
+    number = Column(Integer)
+    age = Column(Integer)
+    nationality = Column(String(50))
+    
+    # Statistiche stagione corrente
+    appearances = Column(Integer, default=0)
+    goals = Column(Integer, default=0)
+    assists = Column(Integer, default=0)
+    yellow_cards = Column(Integer, default=0)
+    red_cards = Column(Integer, default=0)
+    minutes_played = Column(Integer, default=0)
+    
+    # Rating e forma
+    average_rating = Column(Float)  # Media voto ultime partite
+    form_rating = Column(Float)     # Forma ultimi 5 match
+    
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    team_rel = relationship("Team", backref="players")
+    injuries = relationship("Injury", back_populates="player_rel")
+    suspensions = relationship("Suspension", back_populates="player_rel")
+
+
+class Injury(Base):
+    """Infortuni giocatori."""
+    __tablename__ = "injuries"
+
+    id = Column(Integer, primary_key=True)
+    player_id = Column(Integer, ForeignKey("players.id"), nullable=False, index=True)
+    injury_type = Column(String(100))  # es. "Hamstring", "Knee"
+    severity = Column(String(20))      # minor | moderate | major
+    start_date = Column(DateTime, nullable=False)
+    expected_return = Column(DateTime)
+    actual_return = Column(DateTime)
+    status = Column(String(20), default="active", index=True)  # active | recovered
+    
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    player_rel = relationship("Player", back_populates="injuries")
+
+
+class Suspension(Base):
+    """Squalifiche giocatori."""
+    __tablename__ = "suspensions"
+
+    id = Column(Integer, primary_key=True)
+    player_id = Column(Integer, ForeignKey("players.id"), nullable=False, index=True)
+    reason = Column(String(200))  # es. "2 Yellow Cards", "Red Card"
+    matches_banned = Column(Integer, nullable=False)
+    matches_served = Column(Integer, default=0)
+    start_matchday = Column(Integer, nullable=False)
+    end_matchday = Column(Integer)
+    status = Column(String(20), default="active", index=True)  # active | completed
+    
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    player_rel = relationship("Player", back_populates="suspensions")
+
+
+class MatchResult(Base):
+    """Risultati dettagliati partite finite (con statistiche extra)."""
+    __tablename__ = "match_results"
+
+    id = Column(Integer, primary_key=True)
+    match_id = Column(Integer, ForeignKey("matches.id"), unique=True, nullable=False, index=True)
+    
+    # Statistiche aggiuntive
+    home_possession = Column(Integer)  # Percentuale
+    away_possession = Column(Integer)
+    home_shots = Column(Integer)
+    away_shots = Column(Integer)
+    home_shots_on_target = Column(Integer)
+    away_shots_on_target = Column(Integer)
+    home_corners = Column(Integer)
+    away_corners = Column(Integer)
+    home_fouls = Column(Integer)
+    away_fouls = Column(Integer)
+    home_yellow_cards = Column(Integer)
+    away_yellow_cards = Column(Integer)
+    home_red_cards = Column(Integer)
+    away_red_cards = Column(Integer)
+    
+    # Expected Goals (se disponibile da API)
+    home_xg = Column(Float)
+    away_xg = Column(Float)
+    
+    # Metadata
+    source = Column(String(50))  # legaseriea | football-data | api-football
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    match_rel = relationship("Match", backref="result_stats")
+
+
+class ExternalDataSource(Base):
+    """Traccia ultimo sync da fonti esterne."""
+    __tablename__ = "external_data_sources"
+
+    id = Column(Integer, primary_key=True)
+    source_name = Column(String(50), unique=True, nullable=False)  # football-data, api-football
+    last_sync = Column(DateTime)
+    status = Column(String(20), default="active")  # active | error | disabled
+    error_message = Column(Text)
+    requests_made = Column(Integer, default=0)
+    rate_limit_reset = Column(DateTime)
+    
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

@@ -184,60 +184,158 @@ FORM_BY_TEAM: Dict[str, List[str]] = {
 async def scrape_matches() -> List[Match]:
     """Try live scrape; fall back to hardcoded data on any error."""
     try:
-        async with httpx.AsyncClient(headers=HEADERS, timeout=10, follow_redirects=True) as client:
+        async with httpx.AsyncClient(headers=HEADERS, timeout=15, follow_redirects=True) as client:
             resp = await client.get(LEGA_URL)
             resp.raise_for_status()
             matches = _parse_matches(resp.text)
             if matches:
                 logger.info(f"Scraped {len(matches)} matches from legaseriea.it")
                 return matches
+            else:
+                logger.warning("No matches parsed from HTML, trying fallback")
     except Exception as e:
         logger.warning(f"Scraping failed ({e}), using fallback data")
 
     return _build_fallback_matches()
 
 
+def _get_current_matchday(soup: BeautifulSoup) -> int:
+    """Estrae la giornata corrente dal selettore della pagina."""
+    try:
+        # Cerca il selettore della giornata (es. "Giornata 28")
+        matchday_select = soup.find("select", {"name": re.compile(r"giornata|matchday", re.I)})
+        if matchday_select:
+            selected = matchday_select.find("option", selected=True)
+            if selected:
+                text = selected.get_text(strip=True)
+                match = re.search(r'\d+', text)
+                if match:
+                    return int(match.group())
+        
+        # Fallback: cerca nel titolo della pagina
+        title = soup.find("h1", class_=re.compile(r"title|heading", re.I))
+        if title:
+            text = title.get_text(strip=True)
+            match = re.search(r'giornata\s+(\d+)', text, re.I)
+            if match:
+                return int(match.group(1))
+    except Exception as e:
+        logger.warning(f"Could not detect matchday: {e}")
+    
+    return 28  # Default fallback
+
+
+def _parse_team_code(team_name: str) -> str:
+    """Mappa i nomi delle squadre ai codici a 3 lettere."""
+    team_map = {
+        "inter": "INT", "milan": "MIL", "napoli": "NAP", "roma": "ROM",
+        "como": "COM", "atalanta": "ATA", "lazio": "LAZ", "juventus": "JUV",
+        "bologna": "BOL", "fiorentina": "FIO", "torino": "TOR", "udinese": "UDI",
+        "genoa": "GEN", "pisa": "PIS", "verona": "VER", "hellas": "VER",
+        "cagliari": "CAG", "parma": "PAR", "lecce": "LEC", "cremonese": "CRE",
+        "sassuolo": "SAS"
+    }
+    
+    team_lower = team_name.lower()
+    for key, code in team_map.items():
+        if key in team_lower:
+            return code
+    
+    # Fallback: primi 3 caratteri uppercase
+    return team_name[:3].upper()
+
+
 def _parse_matches(html: str) -> List[Match]:
+    """Parser migliorato per il sito della Lega Serie A."""
     soup = BeautifulSoup(html, "html.parser")
     matches = []
+    
+    # Determina la giornata corrente
+    current_matchday = _get_current_matchday(soup)
+    logger.info(f"Parsing matchday {current_matchday}")
 
-    # legaseriea.it renders matches with data attributes or specific class patterns
-    # Try to find match cards
-    cards = soup.find_all("div", class_=re.compile(r"match|fixture|event", re.I))
-    if not cards:
-        return []
+    # Prova diverse strutture HTML che il sito potrebbe usare
+    # Opzione 1: elementi con data-attributes
+    match_elements = soup.find_all(attrs={"data-match-id": True})
+    
+    # Opzione 2: righe della tabella calendario
+    if not match_elements:
+        match_elements = soup.select("tr.match-row, div.match-card, div.fixture")
+    
+    # Opzione 3: ricerca generica per pattern comuni
+    if not match_elements:
+        match_elements = soup.find_all("div", class_=re.compile(r"match|fixture|partita", re.I))
 
-    for card in cards:
+    for elem in match_elements:
         try:
-            teams = card.find_all("span", class_=re.compile(r"team|club", re.I))
-            if len(teams) < 2:
+            # Estrai squadre
+            home_elem = elem.find(class_=re.compile(r"home.*team|squadra.*casa", re.I))
+            away_elem = elem.find(class_=re.compile(r"away.*team|squadra.*trasferta", re.I))
+            
+            if not home_elem or not away_elem:
+                # Prova alternativa: cerca tutte le squadre e prendi prima e seconda
+                teams = elem.find_all(class_=re.compile(r"team|squadra", re.I))
+                if len(teams) >= 2:
+                    home_elem, away_elem = teams[0], teams[1]
+                else:
+                    continue
+            
+            home_team = home_elem.get_text(strip=True)
+            away_team = away_elem.get_text(strip=True)
+            
+            if not home_team or not away_team:
                 continue
-            home = teams[0].get_text(strip=True)
-            away = teams[1].get_text(strip=True)
-            score_el = card.find(class_=re.compile(r"score|result", re.I))
-            score = score_el.get_text(strip=True) if score_el else None
+
+            # Estrai punteggio (se disponibile)
+            score_elem = elem.find(class_=re.compile(r"score|result|punteggio", re.I))
             home_goals, away_goals = None, None
-            if score and "-" in score:
-                parts = score.split("-")
-                if all(p.strip().isdigit() for p in parts):
-                    home_goals, away_goals = int(parts[0]), int(parts[1])
-
-            status = MatchStatus.FINISHED if home_goals is not None else MatchStatus.UPCOMING
-
+            status = MatchStatus.UPCOMING
+            
+            if score_elem:
+                score_text = score_elem.get_text(strip=True)
+                # Match pattern "2-1" o "2 - 1"
+                score_match = re.search(r'(\d+)\s*-\s*(\d+)', score_text)
+                if score_match:
+                    home_goals = int(score_match.group(1))
+                    away_goals = int(score_match.group(2))
+                    status = MatchStatus.FINISHED
+            
+            # Estrai data e ora
+            date_elem = elem.find(class_=re.compile(r"date|data", re.I))
+            time_elem = elem.find(class_=re.compile(r"time|ora|orario", re.I))
+            
+            match_date = date_elem.get_text(strip=True) if date_elem else None
+            match_time = time_elem.get_text(strip=True) if time_elem else None
+            
+            # Normalizza la data (formato ISO)
+            if match_date:
+                # Converti formati tipo "08/03/2026" o "8 Mar 2026"
+                date_match = re.search(r'(\d{1,2})[/-](\d{1,2})[/-](\d{4})', match_date)
+                if date_match:
+                    day, month, year = date_match.groups()
+                    match_date = f"{year}-{month.zfill(2)}-{day.zfill(2)}"
+            
+            home_code = _parse_team_code(home_team)
+            away_code = _parse_team_code(away_team)
+            
+            match_id = f"{current_matchday}-{home_code}-{away_code}"
+            
             matches.append(Match(
-                match_id=f"scraped-{home[:3].upper()}-{away[:3].upper()}",
-                matchday=28,
-                date=None,
-                time=None,
-                home_team=home,
-                away_team=away,
-                home_team_code=home[:3].upper(),
-                away_team_code=away[:3].upper(),
+                match_id=match_id,
+                matchday=current_matchday,
+                date=match_date,
+                time=match_time,
+                home_team=home_team,
+                away_team=away_team,
+                home_team_code=home_code,
+                away_team_code=away_code,
                 home_goals=home_goals,
                 away_goals=away_goals,
                 status=status,
             ))
-        except Exception:
+            
+        except Exception as e:
+            logger.debug(f"Skipping match element: {e}")
             continue
 
     return matches
@@ -248,52 +346,186 @@ def _build_fallback_matches() -> List[Match]:
     return [Match(**d) for d in all_raw]
 
 
-async def scrape_standings() -> List[TeamStats]:
-    """Try live scrape; fall back to hardcoded data."""
+async def scrape_standings(matches: Optional[List[Match]] = None) -> List[TeamStats]:
+    """
+    Try live scrape; fall back to hardcoded data.
+    Se vengono passate le partite, aggiorna le statistiche con i risultati già giocati.
+    """
     try:
-        async with httpx.AsyncClient(headers=HEADERS, timeout=10, follow_redirects=True) as client:
+        async with httpx.AsyncClient(headers=HEADERS, timeout=15, follow_redirects=True) as client:
             resp = await client.get(STANDINGS_URL)
             resp.raise_for_status()
             standings = _parse_standings(resp.text)
             if standings:
                 logger.info(f"Scraped {len(standings)} teams standings")
+                # Aggiorna con le partite già giocate in questa giornata
+                if matches:
+                    standings = _update_standings_with_matches(standings, matches)
                 return standings
     except Exception as e:
         logger.warning(f"Standings scraping failed ({e}), using fallback")
 
-    return _build_fallback_standings()
+    base_standings = _build_fallback_standings()
+    if matches:
+        base_standings = _update_standings_with_matches(base_standings, matches)
+    return base_standings
+
+
+def _update_standings_with_matches(standings: List[TeamStats], matches: List[Match]) -> List[TeamStats]:
+    """
+    Aggiorna le statistiche delle squadre considerando le partite già finite nella giornata corrente.
+    Questo permette di avere predizioni più accurate per le partite rimanenti.
+    """
+    # Crea un dizionario per accesso veloce
+    stats_by_code = {s.team_code: s for s in standings}
+    
+    # Filtra solo le partite finite
+    finished_matches = [m for m in matches if m.status == MatchStatus.FINISHED and m.home_goals is not None]
+    
+    if not finished_matches:
+        return standings
+    
+    logger.info(f"Updating standings with {len(finished_matches)} finished matches")
+    
+    for match in finished_matches:
+        home_code = match.home_team_code
+        away_code = match.away_team_code
+        
+        if home_code not in stats_by_code or away_code not in stats_by_code:
+            continue
+        
+        home_stats = stats_by_code[home_code]
+        away_stats = stats_by_code[away_code]
+        
+        # Aggiorna statistiche partite
+        home_stats.played += 1
+        away_stats.played += 1
+        
+        # Aggiorna gol
+        home_stats.goals_for += match.home_goals
+        home_stats.goals_against += match.away_goals
+        away_stats.goals_for += match.away_goals
+        away_stats.goals_against += match.home_goals
+        
+        # Determina il risultato
+        if match.home_goals > match.away_goals:
+            # Vittoria casa
+            home_stats.won += 1
+            away_stats.lost += 1
+            home_stats.points += 3
+            # Aggiorna forma
+            home_stats.form = (["W"] + home_stats.form)[:5]
+            away_stats.form = (["L"] + away_stats.form)[:5]
+        elif match.home_goals < match.away_goals:
+            # Vittoria trasferta
+            away_stats.won += 1
+            home_stats.lost += 1
+            away_stats.points += 3
+            # Aggiorna forma
+            away_stats.form = (["W"] + away_stats.form)[:5]
+            home_stats.form = (["L"] + home_stats.form)[:5]
+        else:
+            # Pareggio
+            home_stats.drawn += 1
+            away_stats.drawn += 1
+            home_stats.points += 1
+            away_stats.points += 1
+            # Aggiorna forma
+            home_stats.form = (["D"] + home_stats.form)[:5]
+            away_stats.form = (["D"] + away_stats.form)[:5]
+        
+        # Ricalcola goal_diff e medie
+        home_stats.goal_diff = home_stats.goals_for - home_stats.goals_against
+        away_stats.goal_diff = away_stats.goals_for - away_stats.goals_against
+        
+        home_stats.goals_per_game = round(home_stats.goals_for / home_stats.played, 2) if home_stats.played else 0
+        home_stats.conceded_per_game = round(home_stats.goals_against / home_stats.played, 2) if home_stats.played else 0
+        
+        away_stats.goals_per_game = round(away_stats.goals_for / away_stats.played, 2) if away_stats.played else 0
+        away_stats.conceded_per_game = round(away_stats.goals_against / away_stats.played, 2) if away_stats.played else 0
+    
+    # Riordina per punti
+    standings_list = list(stats_by_code.values())
+    standings_list.sort(key=lambda s: (-s.points, -s.goal_diff, -s.goals_for))
+    
+    # Aggiorna posizioni
+    for i, stats in enumerate(standings_list, 1):
+        stats.position = i
+    
+    return standings_list
 
 
 def _parse_standings(html: str) -> List[TeamStats]:
+    """Parser migliorato per la classifica."""
     soup = BeautifulSoup(html, "html.parser")
-    rows = soup.select("table tr, .standings-row, .classifica-row")
     standings = []
-    for row in rows[1:]:  # skip header
-        cells = row.find_all(["td", "span"])
+    
+    # Prova diverse strutture HTML
+    # Opzione 1: tabella classica
+    table = soup.find("table", class_=re.compile(r"classifica|standings|table", re.I))
+    if table:
+        rows = table.find_all("tr")[1:]  # Skip header
+    else:
+        # Opzione 2: div con classi specifiche
+        rows = soup.find_all(class_=re.compile(r"standing.*row|classifica.*row|team.*row", re.I))
+    
+    for row in rows:
+        cells = row.find_all(["td", "th", "div", "span"])
         if len(cells) < 8:
             continue
+        
         try:
-            team = cells[1].get_text(strip=True)
-            if not team:
+            # Cerca il nome della squadra
+            team_elem = row.find(class_=re.compile(r"team.*name|squadra", re.I))
+            if not team_elem:
+                # Fallback: seconda cella di solito è il nome
+                team_elem = cells[1] if len(cells) > 1 else cells[0]
+            
+            team = team_elem.get_text(strip=True)
+            if not team or len(team) < 3:
                 continue
-            standings.append(TeamStats(
-                team=team,
-                team_code=team[:3].upper(),
-                position=len(standings) + 1,
-                played=int(cells[2].get_text(strip=True) or 0),
-                won=int(cells[3].get_text(strip=True) or 0),
-                drawn=int(cells[4].get_text(strip=True) or 0),
-                lost=int(cells[5].get_text(strip=True) or 0),
-                goals_for=int(cells[6].get_text(strip=True) or 0),
-                goals_against=int(cells[7].get_text(strip=True) or 0),
-                goal_diff=0,
-                points=int(cells[8].get_text(strip=True) or 0),
-                form=[],
-                goals_per_game=0,
-                conceded_per_game=0,
-            ))
-        except Exception:
+            
+            # Estrai dati numerici dalle celle
+            numbers = []
+            for cell in cells:
+                text = cell.get_text(strip=True)
+                if text.isdigit():
+                    numbers.append(int(text))
+            
+            # Se abbiamo abbastanza numeri, procediamo
+            if len(numbers) >= 8:
+                position = numbers[0]
+                played = numbers[1]
+                won = numbers[2]
+                drawn = numbers[3]
+                lost = numbers[4]
+                goals_for = numbers[5]
+                goals_against = numbers[6]
+                points = numbers[7] if len(numbers) > 7 else (won * 3 + drawn)
+                
+                team_code = _parse_team_code(team)
+                goal_diff = goals_for - goals_against
+                
+                standings.append(TeamStats(
+                    team=team,
+                    team_code=team_code,
+                    position=position,
+                    played=played,
+                    won=won,
+                    drawn=drawn,
+                    lost=lost,
+                    goals_for=goals_for,
+                    goals_against=goals_against,
+                    goal_diff=goal_diff,
+                    points=points,
+                    form=FORM_BY_TEAM.get(team_code, ["?"] * 5),
+                    goals_per_game=round(goals_for / played, 2) if played else 0,
+                    conceded_per_game=round(goals_against / played, 2) if played else 0,
+                ))
+        except Exception as e:
+            logger.debug(f"Skipping standings row: {e}")
             continue
+    
     return standings
 
 
